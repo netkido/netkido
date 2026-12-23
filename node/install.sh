@@ -54,9 +54,19 @@ if ! [[ -f /etc/apt/sources.list.d/frr.list ]]; then
 fi
 apt-get install -y -qq frr frr-pythontools >/dev/null
 sed -i 's/^bgpd=no/bgpd=yes/' /etc/frr/daemons
-modprobe wireguard 2>/dev/null || true
-modprobe vrf 2>/dev/null || true
-modprobe vxlan 2>/dev/null || true
+# El kernel tiene que poder crear las interfaces de la sede. Se comprueba antes de inscribirse:
+# si falla, el enlace sigue valiendo para repetir la instalación tras reiniciar o cambiar de kernel.
+can_create() { local n=nkcheck0; ip link del "$n" >/dev/null 2>&1 || true
+  ip link add "$n" "$@" >/dev/null 2>&1 && ip link del "$n" >/dev/null 2>&1; }
+missing=()
+can_create type wireguard || missing+=(wireguard)
+can_create type vrf table 4094 || missing+=(vrf)
+can_create type vxlan id 4094 dstport 4789 || missing+=(vxlan)
+can_create type bridge || missing+=(bridge)
+if ((${#missing[@]})); then
+  [[ -d "/lib/modules/$(uname -r)" ]] || die "$(printf "$M_KERNEL_REBOOT" "$(uname -r)")"
+  die "$(printf "$M_KERNEL_MODULES" "$(uname -r)" "${missing[*]}")"
+fi
 
 log "$M_AGENT"
 install -d -m 0755 "$LIB"
@@ -110,9 +120,12 @@ log "$M_ENROLL"
 # apt arranca FRR al instalarlo con bgpd=no: hay que reiniciarlo para que lea «daemons» y arranque bgpd.
 systemctl enable frr >/dev/null 2>&1
 systemctl restart frr
+enroll_opts=()
+if [[ "${NK_KEEP_HOSTNAME:-}" = 1 ]]; then enroll_opts+=(--keep-hostname); fi
 /usr/local/sbin/netkido-agent enroll --portal "$PORTAL" --token "$TOKEN" --lang "$NK_LANG" \
-  || die "$M_ENROLL_FAILED"
+  "${enroll_opts[@]}" || die "$M_ENROLL_FAILED"
 systemctl enable --now netkido-agent >/dev/null
+
 
 log "$M_TUNNEL"
 ok=""

@@ -39,7 +39,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-AGENT_VERSION = "2.4.1"
+AGENT_VERSION = "2.9.1"
+LAN_KEEPALIVE = "nklanup"   # puerto dummy del puente de la LAN (nk*: los gestores de red lo ignoran)
 
 # OpenWrt: procd en vez de systemd, /var en RAM y memoria flash (pocas escrituras).
 OPENWRT = os.path.exists("/etc/openwrt_release")
@@ -71,13 +72,16 @@ EN = {
     "eliminada interfaz sobrante {name}": "removed leftover interface {name}",
     "{iface} sale de la LAN": "{iface} removed from the LAN",
     "la interfaz LAN {iface} no existe (se reintentará en la próxima aplicación)": "LAN interface {iface} does not exist (will retry on the next apply)",
+    "no se puede crear {iface} (falta el módulo dummy): la LAN solo estará activa con un puerto conectado": "cannot create {iface} (dummy module missing): the LAN will only be up with a port connected",
+    "Nombre del equipo: {old} → {new}": "Hostname: {old} → {new}",
+    "Nombre del equipo: {err}": "Hostname: {err}",
+    "no cambiar el nombre del equipo al de la sede": "do not rename the machine after the site",
     "{iface} es la salida a Internet: no se mete en la LAN": "{iface} is the Internet uplink: it is not added to the LAN",
     "nft no está instalado: sin MSS clamping": "nft is not installed: no MSS clamping",
     "{tool} deja de gestionar: {ifaces}": "{tool} no longer manages: {ifaces}",
     "FRR no responde": "FRR is not responding",
     "{iface} es parte de {bridge} (configuración de OpenWrt): quítalo de ahí en LuCI (Red → Interfaces → Dispositivos) para usarlo en la LAN de Netkido":
         "{iface} belongs to {bridge} (OpenWrt configuration): remove it there in LuCI (Network → Interfaces → Devices) to use it in the Netkido LAN",
-    "la detección en la sede no está disponible en OpenWrt": "site intrusion detection is not available on OpenWrt",
     "bgpd no está en marcha: reiniciando FRR": "bgpd is not running: restarting FRR",
     "bgpd no está en marcha": "bgpd is not running",
     "Error aplicando la configuración v{version}: {err}": "Error applying configuration v{version}: {err}",
@@ -143,6 +147,10 @@ DEFAULT_SETTINGS = {
     "vtysh": "vtysh",
     "vty_socket": "",           # laboratorio
     "manage_services": True,    # systemctl (frr, netkido-dhcp)
+    # Nombre del equipo = nombre de la sede en el portal (se sigue al renombrarla). El instalador lo
+    # pone a false con NK_KEEP_HOSTNAME=1; se puede cambiar a mano en agent.json.
+    "sync_hostname": True,
+    "hosts_file": "/etc/hosts",
     "dhcp": True,
     "dnsmasq_conf": os.path.join(CONF_DIR, "dnsmasq-lan.conf"),
     "sysctl_file": "/etc/sysctl.d/90-netkido.conf",
@@ -205,6 +213,12 @@ def tcp_md5_supported():
     return _TCP_MD5
 
 
+# True mientras el agente aplica la configuración desde el ExecStartPre de su propio servicio: los
+# servicios ordenados «After=netkido-agent.service» (DHCP, IDS) esperarían a que el agente terminase
+# de arrancar y el agente a ellos. Ahí se arrancan sin esperar (--no-block).
+SVC_NO_BLOCK = False
+
+
 def svc(action, name, check=True):
     """Arranca, para o consulta un servicio con systemd o, en OpenWrt, con su script de /etc/init.d.
     action: start (y habilitar al arrancar), restart, stop (y deshabilitar) o active (→ bool)."""
@@ -228,11 +242,12 @@ def svc(action, name, check=True):
         return sh([init, action], check=check)
     if action == "active":
         return sh(["systemctl", "is-active", "--quiet", name], check=False).returncode == 0
+    nb = ["--no-block"] if SVC_NO_BLOCK else []
     if action == "start":
-        return sh(["systemctl", "enable", "--now", name], check=check)
+        return sh(["systemctl", "enable", "--now", *nb, name], check=check)
     if action == "stop":
         return sh(["systemctl", "disable", "--now", name], check=False)
-    return sh(["systemctl", action, name], check=check)
+    return sh(["systemctl", action, *(nb if action == "restart" else []), name], check=check)
 
 
 def atomic_write(path, content, mode=0o600):
@@ -398,6 +413,43 @@ class Applier:
                 raise RuntimeError(f"{name}: {e}") from None
         log.info(_("Configuración v{version} aplicada (VRF {vrf}, L3VNI {l3vni}, LAN {lan})",
                    version=c['version'], vrf=c['overlay']['vrf'], l3vni=c['overlay']['l3vni'], lan=c['lan']['address']))
+        # El nombre del equipo no es la red: si falla, la configuración queda aplicada igual.
+        try:
+            self.hostname(c)
+        except Exception as e:
+            log.warning(_("Nombre del equipo: {err}", err=e))
+
+    def hostname(self, c):
+        """Pone al equipo el nombre de la sede (node.system_hostname, ya en formato RFC 1123)."""
+        want = (c["node"].get("system_hostname") or "").strip()
+        if not want or not self.s.get("sync_hostname", True) or not self.s.get("manage_services"):
+            return
+        if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", want):
+            return
+        old = socket.gethostname()
+        if old == want:
+            return
+        if OPENWRT:
+            sh(["uci", "set", f"system.@system[0].hostname={want}"])
+            sh(["uci", "commit", "system"])
+            # /proc no admite el fichero temporal de atomic_write: se escribe directamente.
+            with open("/proc/sys/kernel/hostname", "w") as f:
+                f.write(want)
+            sh(["/etc/init.d/system", "reload"], check=False)
+        else:
+            # Antes /etc/hosts que el nombre: sudo avisa si no resuelve el suyo.
+            hosts = read(self.s["hosts_file"], "") or ""
+            line = f"127.0.1.1\t{want}"
+            new = re.sub(r"(?m)^127\.0\.1\.1[ \t].*$", line, hosts) if re.search(r"(?m)^127\.0\.1\.1[ \t]", hosts) \
+                else hosts + ("" if hosts.endswith("\n") or not hosts else "\n") + line + "\n"
+            if new != hosts:
+                atomic_write(self.s["hosts_file"], new, 0o644)
+            if sh(["hostnamectl", "set-hostname", want], check=False).returncode != 0:
+                atomic_write("/etc/hostname", want + "\n", 0o644)
+                sh(["hostname", want])
+            if os.path.isdir("/etc/cloud/cloud.cfg.d"):  # que cloud-init no lo deshaga al reiniciar
+                atomic_write("/etc/cloud/cloud.cfg.d/99-netkido-hostname.cfg", "preserve_hostname: true\n", 0o644)
+        log.info(_("Nombre del equipo: {old} → {new}", old=old, new=want))
 
     def sysctl(self, c, _prev):
         content = "net.ipv4.ip_forward = 1\nnet.ipv4.conf.all.rp_filter = 2\nnet.ipv4.conf.default.rp_filter = 2\n"
@@ -515,12 +567,20 @@ class Applier:
                 sh(["ip", "addr", "del", tok, "dev", br], check=False)
         sh(["ip", "addr", "replace", want, "dev", br])
         sh(["ip", "link", "set", br, "up"])
+        self._lan_keepalive(br)
         wanted = set(lan["interfaces"])
-        old = set((previous or {}).get("lan", {}).get("interfaces", [])) - wanted
+        # Puertos que ha puesto el agente: además de la configuración anterior, los apuntados en disco.
+        # Si una aplicación falla a medias, la configuración guardada ya es la nueva y sin esto el
+        # reintento no sabría qué puertos hay que sacar.
+        tracked = self._lan_ports()
+        old = (set((previous or {}).get("lan", {}).get("interfaces", [])) | tracked) - wanted
+        self._save_lan_ports(tracked, old | wanted)
         for i in sorted(old):
-            if iface_exists(i):
-                sh(["ip", "link", "set", i, "nomaster"], check=False)
+            # Solo si sigue en este puente: puede que ya se use en otro (p. ej. br-lan).
+            if iface_exists(i) and (link_info(i) or {}).get("master") == br:
+                sh(["ip", "link", "set", i, "nomaster"])
                 log.info(_("{iface} sale de la LAN", iface=i))
+        self._save_lan_ports(old | wanted, wanted)
         for i in sorted(wanted):
             if not iface_exists(i):
                 log.warning(_("la interfaz LAN {iface} no existe (se reintentará en la próxima aplicación)", iface=i))
@@ -539,6 +599,32 @@ class Applier:
                 sh(["ip", "addr", "flush", "dev", i, "scope", "global"], check=False)
             sh(["ip", "link", "set", i, "master", br])
             sh(["ip", "link", "set", i, "up"])
+
+    @staticmethod
+    def _lan_ports():
+        try:
+            ports = json.loads(read(os.path.join(STATE_DIR, "lan-ports.json"), "") or "[]")
+        except ValueError:
+            return set()
+        return {p for p in ports if isinstance(p, str) and RE_IFACE.match(p)} if isinstance(ports, list) else set()
+
+    @staticmethod
+    def _save_lan_ports(before, ports):
+        if ports != before:     # en OpenWrt está en la flash: solo se escribe si cambia
+            atomic_write(os.path.join(STATE_DIR, "lan-ports.json"), json.dumps(sorted(ports)) + "\n", 0o600)
+
+    def _lan_keepalive(self, br):
+        """Un puente sin puertos no tiene portadora: su ruta no se anuncia y la IP del router de la
+        sede no responde. Un puerto «dummy» lo mantiene activo aunque no haya nada conectado."""
+        if not iface_exists(LAN_KEEPALIVE):
+            sh(["modprobe", "dummy"], check=False)
+            if sh(["ip", "link", "add", LAN_KEEPALIVE, "type", "dummy"], check=False).returncode != 0:
+                log.warning(_("no se puede crear {iface} (falta el módulo dummy): la LAN solo estará activa "
+                              "con un puerto conectado", iface=LAN_KEEPALIVE))
+                return
+        if (link_info(LAN_KEEPALIVE) or {}).get("master") != br:
+            sh(["ip", "link", "set", LAN_KEEPALIVE, "master", br])
+        sh(["ip", "link", "set", LAN_KEEPALIVE, "up"])
 
     def mss(self, c, _prev):
         if not shutil.which("nft"):
@@ -813,6 +899,16 @@ class Agent:
 
     # ---- heartbeat
     def heartbeat(self, first=False):
+        if not first and not self.disabled and self.applied_version() is not None:
+            cached = self.cached_config()
+            try:  # cada minuto: devuelve el nombre del equipo al de la sede si alguien lo cambió a mano
+                if cached:
+                    self.applier.hostname(cached)
+                self._hostname_err = None
+            except Exception as e:
+                if str(e) != getattr(self, "_hostname_err", None):   # una vez, no cada minuto
+                    self._hostname_err = str(e)
+                    log.warning(_("Nombre del equipo: {err}", err=e))
         payload = {
             "agent_version": AGENT_VERSION,
             "bgp_md5": tcp_md5_supported(),
@@ -1034,6 +1130,8 @@ def cmd_enroll(args):
     if args.lang:
         s["lang"] = args.lang
         set_lang(args.lang)
+    if args.keep_hostname:
+        s["sync_hostname"] = False
     os.makedirs(CONF_DIR, exist_ok=True)
     os.makedirs(STATE_DIR, exist_ok=True)
     pub = ensure_wg_key(s["wg_key_file"])
@@ -1061,9 +1159,11 @@ def cmd_enroll(args):
 
 
 def cmd_apply(args):
+    global SVC_NO_BLOCK
     s = load_settings()
     agent = Agent(s)
     if args.cached:
+        SVC_NO_BLOCK = True
         cfg = agent.cached_config()
         if not cfg:
             log.error(_("No hay configuración guardada"))
@@ -1114,6 +1214,7 @@ def main():
     e.add_argument("--token", required=True)
     e.add_argument("--insecure", action="store_true", help=_("no verificar TLS (solo laboratorio)"))
     e.add_argument("--lang", choices=sorted(LANGS), help=_("idioma de los mensajes del agente"))
+    e.add_argument("--keep-hostname", action="store_true", help=_("no cambiar el nombre del equipo al de la sede"))
     a = sub.add_parser("apply", help=_("aplicar la configuración"))
     a.add_argument("--cached", action="store_true", help=_("usar la última guardada sin preguntar al portal"))
     sub.add_parser("run", help=_("ejecutar el agente"))

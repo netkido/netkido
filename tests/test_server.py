@@ -166,6 +166,14 @@ class ServerTest(unittest.TestCase):
         data = r.read()
         self.assertEqual(hashlib.sha256(data).hexdigest(), r.headers["X-Netkido-Agent-Sha256"])
 
+    def test_3b_installer_messages_are_defined(self):
+        import re
+        with open(os.path.join(ROOT, "node/install.sh"), encoding="utf-8") as f:
+            used = set(re.findall(r"\$\{?M_([A-Z_]+)", f.read()))
+        with open(os.path.join(ROOT, "server/messages.json"), encoding="utf-8") as f:
+            for lang, msgs in json.load(f).items():
+                self.assertEqual(set(), used - set(msgs), lang)
+
     def test_4_replayed_request_is_rejected(self):
         _t, r = self.enroll("Almacén", "192.168.40.1/24", "almacen")
         import time

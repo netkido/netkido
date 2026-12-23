@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 DEFAULTS = {
     "CONF_FILE": "/etc/netkido/hub.conf",
@@ -310,7 +310,31 @@ def apply_nft(state, s):
     # regla no casa: el paquete cae en el drop final (falla cerrado).
     run([s["NFT"], "-c", "-f", path])
     run([s["NFT"], "-f", path])
-    return f"nftables: {sum(1 for _ in all_nodes(state))} sedes en inet netkido_iso"
+    return f"nftables: {sum(1 for _ in all_nodes(state))} sedes en inet netkido_iso" + open_legacy_forward(state["hub"]["interface"])
+
+
+FORWARD_COMMENT = "netkido: entre sedes (filtrado en inet netkido_iso)"
+
+
+def open_legacy_forward(iface):
+    """Algunas imágenes (Oracle Cloud, ufw con «routed deny») traen en iptables un FORWARD que lo
+    rechaza todo, p. ej. «REJECT --reject-with icmp-host-prohibited». Un accept en netkido_iso no
+    evita el rechazo de otra tabla, así que el tráfico entre sedes moría ahí aunque BGP funcionara.
+    Se abre wg0→wg0 en esa misma cadena: el aislamiento ya lo ha aplicado netkido_iso antes
+    (prioridad -10), así que solo pasa lo que netkido_iso ha aceptado."""
+    ipt = shutil.which("iptables")
+    if not ipt:
+        return ""
+    listing = run([ipt, "-w", "-S", "FORWARD"], check=False)
+    if listing.returncode != 0:
+        return ""
+    rule = ["-i", iface, "-o", iface, "-m", "comment", "--comment", FORWARD_COMMENT, "-j", "ACCEPT"]
+    if run([ipt, "-w", "-C", "FORWARD", *rule], check=False).returncode == 0:
+        return ""
+    if "-P FORWARD DROP" not in listing.stdout and not re.search(r"-j (REJECT|DROP)\b", listing.stdout):
+        return ""
+    run([ipt, "-w", "-I", "FORWARD", "1", *rule])
+    return f"; iptables FORWARD: abierto {iface}→{iface}"
 
 
 
